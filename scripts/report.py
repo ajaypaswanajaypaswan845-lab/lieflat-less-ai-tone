@@ -33,19 +33,19 @@ from detect import REGEX_HITS  # 名字 → 级别映射（A/B/H/X）
 # HTML 顶部指标对比表：键 → (展示名, 方向说明, 人类参考)
 # 参考值来自 270 对配对实测中位值（见 RESEARCH.md / 配对指标结果 CSV）。
 METRIC_ROWS = [
-    ("翻案腔", "不是A而是B 对举", "低", 0.22),
-    ("提示语冒号", "结论提示冒号", "低", 0.08),
-    ("顿号并列≥3", "密集并列", "低", 1.78),
-    ("过长前置定语", "前置定语长", "低", 0.1),
+    ("翻案腔", "不是A而是B 对举", "low", 0.22),
+    ("提示语冒号", "结论提示冒号", "low", 0.08),
+    ("顿号并列≥3", "密集并列", "low", 1.78),
+    ("过长前置定语", "前置定语长", "low", 0.1),
 ]
 
 STRUCT_ROWS = [
-    ("句长CV", "句长起伏", "越高越参差", "人类≈0.54 / AI≈0.46"),
-    ("节长CV", "节长参差", "越高越参差", "人类≈0.83 / AI≈0.31"),
-    ("小标题/千字", "分节密度", "越低越整篇连写", "人类≈0.32 / AI≈1.26"),
-    ("两句同构/百段", "相邻句同构", "越低越好", "人类≈5.52 / AI≈8.71"),
-    ("三句同构/百段", "三连同构(粗筛)", "越低越好", "人类≈0.41 / AI≈0.84"),
-    ("mtld粗估", "换词多样性", "低于人类≈自然", "人类≈143 / AI≈227"),
+    ("句长CV", "句长起伏", "high", "人类≈0.54 / AI≈0.46"),
+    ("节长CV", "节长参差", "high", "人类≈0.83 / AI≈0.31"),
+    ("小标题/千字", "分节密度", "low", "人类≈0.32 / AI≈1.26"),
+    ("两句同构/百段", "相邻句同构", "low", "人类≈5.52 / AI≈8.71"),
+    ("三句同构/百段", "三连同构(粗筛)", "low", "人类≈0.41 / AI≈0.84"),
+    ("mtld粗估", "换词多样性(二字组伪词)", "low", "仅纵向对比（分词口径≈143/227）"),
 ]
 
 FINGERPRINT_ROWS = [
@@ -84,8 +84,17 @@ def esc(s):
     return html.escape(str(s), quote=False)
 
 
+def _norm_dir(better):
+    if better in ("low", "低", "越低越好", "越低越整篇连写", "低于人类≈自然"):
+        return "low"
+    if better in ("high", "高", "越高越参差", "越高越好"):
+        return "high"
+    return better
+
+
 def arrow(before, after, better="low"):
     """better: 'low'=数值低更好, 'high'=数值高更好, None=不判方向"""
+    better = _norm_dir(better)
     if before is None or after is None or before == after:
         cls, mark = "flat", "→"
     elif better == "low":
@@ -182,12 +191,24 @@ def semantic_section(sem):
         # 衔接连环长度
         chain_note = ""
         if key == "cohesion":
-            labels = [c.get("label") for c in items]
             best = cur = 0
-            for lb in labels:
-                cur = cur + 1 if lb == "明确承接" else 0
+            prev_idx = None
+            has_gaps = False
+            for c in items:
+                lb = c.get("label")
+                idx = c.get("idx")
+                contiguous = (idx is None or prev_idx is None or idx == prev_idx + 1)
+                if not contiguous:
+                    has_gaps = True
+                if lb == "明确承接":
+                    cur = (cur + 1) if contiguous else 1
+                else:
+                    cur = 0
                 best = max(best, cur)
-            chain_note = f"（最长连环 {best} 个接口；≥6 为 AI 特征，人类中位 2）"
+                prev_idx = idx
+            trunc = bool((sem.get("meta") or {}).get("truncated"))
+            gap_note = "；因长文抽样存在断点，仅统计连续抽样片段" if (has_gaps or trunc) else ""
+            chain_note = f"（最长连续连环 {best} 个接口；≥6 为 AI 特征，人类中位 2{gap_note}）"
             if best >= 6:
                 chain_note = f'<span class="up">⚠ {chain_note}</span>'
         if key == "cohesion" and chain_note:
@@ -258,6 +279,7 @@ def diff_section(text0, text1):
 # ---------------- Markdown 报告 ----------------
 
 def arrow_md(before, after, better="low"):
+    better = _norm_dir(better)
     if before is None or after is None or before == after:
         return "→"
     if better == "low":
@@ -331,12 +353,24 @@ def semantic_section_md(sem):
         out.append(f"### {title}（{len(items)} 条：{stats}）")
         out.append("")
         if key == "cohesion":
-            labels = [c.get("label") for c in items]
             best = cur = 0
-            for lb in labels:
-                cur = cur + 1 if lb == "明确承接" else 0
+            prev_idx = None
+            has_gaps = False
+            for c in items:
+                lb = c.get("label")
+                idx = c.get("idx")
+                contiguous = (idx is None or prev_idx is None or idx == prev_idx + 1)
+                if not contiguous:
+                    has_gaps = True
+                if lb == "明确承接":
+                    cur = (cur + 1) if contiguous else 1
+                else:
+                    cur = 0
                 best = max(best, cur)
-            note = f"最长连环 {best} 个接口；≥6 为 AI 特征，人类中位 2。"
+                prev_idx = idx
+            trunc = bool((sem.get("meta") or {}).get("truncated"))
+            gap_note = "（注：长文抽样存在断点，仅计连续片段）" if (has_gaps or trunc) else ""
+            note = f"最长连续连环 {best} 个接口；≥6 为 AI 特征，人类中位 2。{gap_note}"
             if best >= 6:
                 note = f"⚠ {note}"
             out.append(note)

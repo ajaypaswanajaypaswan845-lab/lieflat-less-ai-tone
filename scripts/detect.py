@@ -98,7 +98,7 @@ SYN_GROUPS = [
 ]
 
 # 阈值 [可调]：换语料后重标
-TH_SENT_CV = 0.55      # 句长CV低于此 → 节奏偏均匀（v1实测 人类0.67 / AI0.58）
+TH_SENT_CV = 0.54      # 句长CV低于此 → 节奏偏均匀（v1实测 人类0.67 / AI0.58）
 TH_SECT_CV = 0.45      # 节长CV低于此 → 节长偏均匀
 TH_HEAD_KK = 0.50      # 每千字小标题超过此 → 切得偏碎
 TH_ISO_100P = 8.0      # 每百段两句同构超过此 → 同构偏多（人类4.81 / AI9.41）
@@ -123,6 +123,7 @@ HUMAN_REF = {
 
 HEADING = re.compile(r"^#{1,6}\s")
 BOLD_LINE = re.compile(r"^\*\*[^*]{2,40}\*\*$")
+TEXT_HEADING = re.compile(r"^(?:0?\d{1,2}|[一二三四五六七八九十]{1,3})[、.\s]\s*\S{2,30}$")
 LIST_LINE = re.compile(r"^\s{0,3}(?:[-*+]|\d+[.、)])\s")
 QUOTE_LINE = re.compile(r"^>")
 FENCE = re.compile(r"^```")
@@ -157,10 +158,12 @@ def isomorphic_triples(text):
     for kind, body, first_no in paragraph_blocks(text):
         if kind != "prose":
             continue
-        sents = [s for s in split_sents(body) if len(s) > 10]
+        raw_parts = [p.strip() for p in re.split(r"(?<=[。！？；])", body) if len(p.strip()) > 10]
+        sents = [s.rstrip("。！？；") for s in raw_parts]
         for i in range(len(sents) - 2):
             sigs = [signature(s) for s in sents[i:i + 3]]
-            if all(s == sigs[0] for s in sigs) and sigs[0][0] >= 1:
+            all_q = all(p.endswith("？") for p in raw_parts[i:i + 3])
+            if all(s == sigs[0] for s in sigs) and (sigs[0][0] >= 1 or all_q):
                 out.append({"line": first_no,
                             "sents": sents[i:i + 3]})
     return out
@@ -205,6 +208,11 @@ def paragraph_blocks(text):
             cur_kind = cur_kind or "list"
         elif BOLD_LINE.match(line) and cur_kind is None:
             cur_kind = "heading"
+        elif TEXT_HEADING.match(line.strip()) and not line.strip().endswith(("。", "！", "？", "；", "，", "：", ":")) and cur_kind is None and len(cur) == 1:
+            cur_kind = "heading"
+        elif cur_kind == "heading" and len(cur) > 1 and not HEADING.match(cur[0]):
+            # Multi-line block starting with a numbered line is a prose/list block, not a standalone heading
+            cur_kind = "prose"
     if cur:
         blocks.append((cur_kind or "prose", "\n".join(cur), start))
     return blocks
@@ -313,7 +321,7 @@ def measure_docs(docs):
 
     return {
         "meta": {
-            "篇数": len(docs), "万汉字": round(total_han / 10000, 2),
+            "篇数": len(docs), "万汉字": round(total_han / 10000, 2), "汉字数": total_han,
             "段数": n_para, "小标题数": n_head,
         },
         "density": {name: round(n / kk, 3) for name, n in
@@ -372,7 +380,7 @@ def extract_candidates(docs):
             a, b = blocks[i][0], blocks[i + 1][0]
             tail = split_sents(a) or [a[-60:]]
             head = split_sents(b) or [b[:60]]
-            cohesion.append({"type": "cohesion",
+            cohesion.append({"type": "cohesion", "idx": i,
                              "file": fname, "line": blocks[i + 1][1],
                              "prev_tail": tail[-1], "next_head": head[0]})
         # 3) 冒号句：正文冒号（引号内/标题/列表行除外）
@@ -383,10 +391,14 @@ def extract_candidates(docs):
                 continue
             if in_fence or HEADING.match(line) or LIST_LINE.match(line) or NOISE_RE.search(line):
                 continue
-            for m in re.finditer(r"([^：:，。！？\n]{2,30})[：:](.{2,60})", line):
+            clean_line = re.sub(r"https?://\S+", "", line)
+            for m in re.finditer(r"([^：:，。！？\n]{2,30})[：:](?=\S)", clean_line):
+                after = clean_line[m.end():m.end() + 60].strip()
+                if len(after) < 2:
+                    continue
                 colon.append({"type": "colon",
                               "file": fname, "line": no,
-                              "colon_before": m.group(1), "colon_after": m.group(2)[:60],
+                              "colon_before": m.group(1).strip(), "colon_after": after,
                               "sentence": line.strip()[:120]})
         # 4) 三连同构：signature 粗筛 + Claude 判高度同构
         iso3.extend(dict(c, file=fname) for c in isomorphic_triples(text))
@@ -485,7 +497,7 @@ def fmt_report(r, max_hits):
         out.append("  （结构节奏各项均在参考区间内）")
     if s["mtld粗估"]:
         ref = HUMAN_REF["mtld粗估"]
-        out.append(f"  mtld粗估={s['mtld粗估']}（人类中位≈{ref['ref']} / AI≈{ref['ai']}；高于人类=换词多不敢重复；粗估，仅供参考）")
+        out.append(f"  mtld粗估={s['mtld粗估']}（二字组伪词口径，与分词口径 {ref['ref']}/{ref['ai']} 刻度不可直接对比，仅作改前后纵向参考）")
     out.append("")
     out.append("处理顺序建议：先A后B；C级项改写需要动结构或补信息，"
                "超出白名单边界，只在用户明确要求时另议。")
@@ -532,7 +544,7 @@ def main():
         return
 
     r = measure_docs(docs)
-    if r["meta"]["万汉字"] < 0.05:
+    if r["meta"].get("汉字数", 0) < 500:
         print("汉字过少（<500），检测无意义", file=sys.stderr)
         sys.exit(1)
 
